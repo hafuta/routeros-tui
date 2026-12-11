@@ -538,11 +538,14 @@ fn draw_table(frame: &mut Frame<'_>, area: Rect, app: &App) {
     } else {
         "No matching resources"
     };
-    let lines = app.table.lines(
+    // The run loop redraws every frame, so reading the clock here is enough to
+    // animate clipped cells in the selected row; no extra tick is needed.
+    let lines = app.table.lines_at(
         &styles,
         usize::from(inner.width),
         usize::from(inner.height),
         empty,
+        std::time::Instant::now(),
     );
     frame.render_widget(Paragraph::new(lines), inner);
 }
