@@ -1,12 +1,13 @@
 //! Filterable / sortable table state.
 
 use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use mtui_core::ColumnSpec;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use crate::layout::{clip_line, constrain_lines};
 use crate::styles::Styles;
@@ -17,8 +18,20 @@ const DEFAULT_VIEWPORT_WIDTH: usize = 80;
 const DEFAULT_VIEWPORT_HEIGHT: usize = 12;
 /// Upper bound for a column widened to fit its content. `ColumnSpec::width`
 /// stays the minimum; a longer value grows the column up to this cap and is
-/// clipped beyond it (the inspector and property sheet show the full value).
+/// clipped beyond it. The selected row scrolls the clipped part into view
+/// (see [`TableState::lines_at`]); the inspector and property sheet show the
+/// full value.
 pub const MAX_FIT_COLUMN_WIDTH: usize = 40;
+/// A clipped cell in the selected row rests on its start for this long
+/// before it scrolls, and again each time it wraps back around.
+pub const MARQUEE_PAUSE: Duration = Duration::from_millis(1500);
+/// Time between one-column steps of a scrolling cell.
+pub const MARQUEE_STEP: Duration = Duration::from_millis(250);
+/// Blank run between the end of a scrolling value and its next start.
+const MARQUEE_GAP: &str = "   ";
+/// Cells narrower than this keep the ellipsis: a few columns are too small a
+/// window to read a moving value through.
+const MARQUEE_MIN_WIDTH: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SortDir {
@@ -45,6 +58,11 @@ pub struct TableState {
     /// Rendered width per column: `ColumnSpec::width` widened to the longest
     /// value in `rows`, capped at [`MAX_FIT_COLUMN_WIDTH`].
     fit_widths: Vec<usize>,
+    /// Selected row (`.id`, else its position) the marquee is running for.
+    marquee_key: Option<String>,
+    /// When the marquee for `marquee_key` started. A poll that reloads the
+    /// same rows keeps it, so a scrolling cell does not jump back to its start.
+    marquee_since: Instant,
 }
 
 impl TableState {
@@ -65,6 +83,8 @@ impl TableState {
             filtered: Vec::new(),
             checked: HashSet::new(),
             fit_widths: columns.iter().map(spec_width).collect(),
+            marquee_key: None,
+            marquee_since: Instant::now(),
         }
     }
 
@@ -293,6 +313,7 @@ impl TableState {
             &self.fit_widths,
             self.effective_col_offset(width),
             width,
+            None,
             |idx, col| {
                 let mut title = col.title.to_string();
                 if self.sort_col == Some(idx) {
@@ -316,11 +337,25 @@ impl TableState {
         styles: &Styles,
         width: usize,
     ) -> Line<'static> {
+        self.styled_row_line(row, selected, styles, width, None)
+    }
+
+    /// [`Self::row_line`] with clipped cells scrolled `marquee` into their
+    /// cycle; `None` keeps the ellipsis.
+    fn styled_row_line(
+        &self,
+        row: &Row,
+        selected: bool,
+        styles: &Styles,
+        width: usize,
+        marquee: Option<Duration>,
+    ) -> Line<'static> {
         let line = packed_row_line(
             &self.columns,
             &self.fit_widths,
             self.effective_col_offset(width),
             width,
+            marquee,
             |_, col| {
                 let text = if col.key == "name" {
                     crate::path_tree::visible_name(
@@ -354,7 +389,8 @@ impl TableState {
         }
     }
 
-    /// Render header + visible rows into a `width` × `height` canvas.
+    /// Render header + visible rows into a `width` × `height` canvas. Clipped
+    /// cells end in an ellipsis; see [`Self::lines_at`] for the live view.
     #[must_use]
     pub fn lines(
         &self,
@@ -362,6 +398,34 @@ impl TableState {
         width: usize,
         height: usize,
         empty_hint: &str,
+    ) -> Vec<Line<'static>> {
+        self.render_lines(styles, width, height, empty_hint, None)
+    }
+
+    /// [`Self::lines`] as of `now`: clipped cells in the selected row scroll
+    /// left one column per [`MARQUEE_STEP`] and loop back to their start, so
+    /// the hidden part of the value can be read in place. Each loop rests on
+    /// the start for [`MARQUEE_PAUSE`], and moving to another row restarts it.
+    #[must_use]
+    pub fn lines_at(
+        &self,
+        styles: &Styles,
+        width: usize,
+        height: usize,
+        empty_hint: &str,
+        now: Instant,
+    ) -> Vec<Line<'static>> {
+        let elapsed = now.saturating_duration_since(self.marquee_since);
+        self.render_lines(styles, width, height, empty_hint, Some(elapsed))
+    }
+
+    fn render_lines(
+        &self,
+        styles: &Styles,
+        width: usize,
+        height: usize,
+        empty_hint: &str,
+        marquee: Option<Duration>,
     ) -> Vec<Line<'static>> {
         let mut lines = Vec::new();
         let mut body_h = height;
@@ -384,7 +448,8 @@ impl TableState {
                     continue;
                 };
                 let selected = start + i == self.selected;
-                lines.push(self.row_line(row, selected, styles, width));
+                let marquee = marquee.filter(|_| selected);
+                lines.push(self.styled_row_line(row, selected, styles, width, marquee));
             }
         }
         constrain_lines(lines, width, height)
@@ -473,6 +538,25 @@ impl TableState {
             .min(self.max_col_offset(self.content_width()));
     }
 
+    /// Restart the marquee if the cursor is now on another row. Keyed by
+    /// `.id`, so a poll that reloads the same rows keeps the phase.
+    ///
+    /// Call once per event, after rows and selection settle: a refresh can
+    /// pass through another row on the way (`set_rows`, then `select_id`), and
+    /// syncing there would restart the marquee on every poll.
+    pub fn sync_marquee(&mut self) {
+        let key = self.selected_row().map(|row| {
+            row.get(".id")
+                .filter(|id| !id.is_empty())
+                .cloned()
+                .unwrap_or_else(|| format!("#{}", self.selected))
+        });
+        if key != self.marquee_key {
+            self.marquee_key = key;
+            self.marquee_since = Instant::now();
+        }
+    }
+
     fn content_width(&self) -> usize {
         self.viewport_width
     }
@@ -557,6 +641,7 @@ fn packed_row_line<F>(
     fit_widths: &[usize],
     col_offset: usize,
     max_width: usize,
+    marquee: Option<Duration>,
     mut cell_text: F,
 ) -> Line<'static>
 where
@@ -577,7 +662,10 @@ where
         let col_w = column_width(columns, fit_widths, idx);
         let cell_w = col_w.min(available);
         let (raw, style) = cell_text(idx, col);
-        let text = clip_line(&raw, cell_w);
+        let text = match marquee {
+            Some(elapsed) => marquee_window(&raw, cell_w, elapsed),
+            None => clip_line(&raw, cell_w),
+        };
         let padded = format!("{text:<cell_w$}");
         if sep > 0 {
             spans.push(Span::styled(" ".repeat(sep), style));
@@ -590,6 +678,70 @@ where
         }
     }
     Line::from(spans)
+}
+
+/// Columns a marquee looping over `cycle` columns has advanced after
+/// `elapsed`: zero for [`MARQUEE_PAUSE`], then one more per [`MARQUEE_STEP`]
+/// until it wraps back to zero and rests again.
+fn marquee_offset(cycle: usize, elapsed: Duration) -> usize {
+    let Ok(steps) = u32::try_from(cycle) else {
+        return 0;
+    };
+    if steps == 0 {
+        return 0;
+    }
+    let period = (MARQUEE_PAUSE + MARQUEE_STEP * steps).as_nanos();
+    let phase = elapsed.as_nanos() % period;
+    let pause = MARQUEE_PAUSE.as_nanos();
+    if phase < pause {
+        return 0;
+    }
+    usize::try_from((phase - pause) / MARQUEE_STEP.as_nanos()).unwrap_or(0)
+}
+
+/// `text` in a `width`-column window scrolled `elapsed` into its marquee.
+/// Text that fits, a cell narrower than [`MARQUEE_MIN_WIDTH`], and the
+/// resting frame all clip with an ellipsis; while moving, the value loops
+/// through [`MARQUEE_GAP`] back to its start. Always `width` columns wide
+/// when the text does not fit: a wide glyph cut at either edge becomes a
+/// blank.
+fn marquee_window(text: &str, width: usize, elapsed: Duration) -> String {
+    if width < MARQUEE_MIN_WIDTH || text.width() <= width {
+        return clip_line(text, width);
+    }
+    let cycle: Vec<(char, usize)> = text
+        .chars()
+        .chain(MARQUEE_GAP.chars())
+        .map(|ch| (ch, ch.width().unwrap_or(0)))
+        .collect();
+    let cycle_width = cycle.iter().map(|&(_, w)| w).sum();
+    let offset = marquee_offset(cycle_width, elapsed);
+    if offset == 0 {
+        return clip_line(text, width);
+    }
+    let mut out = String::with_capacity(width);
+    let mut col = 0;
+    let mut used = 0;
+    // `cycle_width > width > 0`, so a visible glyph always ends the loop.
+    for &(ch, w) in cycle.iter().cycle() {
+        if col < offset {
+            if col + w > offset {
+                let cut = (col + w - offset).min(width - used);
+                out.push_str(&" ".repeat(cut));
+                used += cut;
+            }
+            col += w;
+            continue;
+        }
+        if used + w > width {
+            break;
+        }
+        out.push(ch);
+        used += w;
+        col += w;
+    }
+    out.push_str(&" ".repeat(width - used));
+    out
 }
 
 fn cell_style(key: &str, value: &str, selected: bool, styles: &Styles) -> Style {
@@ -1032,5 +1184,141 @@ mod scroll_tests {
             filtered.contains("flash/skins"),
             "filter should flatten: {filtered}"
         );
+    }
+
+    const LONG_NAME: &str = "ether1 - WAN uplink to the provider fiber router on the roof";
+
+    /// Two rows sharing a name longer than [`MAX_FIT_COLUMN_WIDTH`].
+    fn long_name_state() -> TableState {
+        let mut state = TableState::new(&columns());
+        let rows = ["*1", "*2"]
+            .into_iter()
+            .map(|id| {
+                let mut row = HashMap::new();
+                row.insert(".id".into(), id.into());
+                row.insert("name".into(), LONG_NAME.into());
+                row.insert("type".into(), "ether".into());
+                row
+            })
+            .collect();
+        state.set_rows(rows);
+        state.sync_viewport(80, 6);
+        state.sync_marquee();
+        state
+    }
+
+    /// Elapsed time at which the marquee has advanced `steps` columns.
+    fn after_steps(steps: u32) -> Duration {
+        MARQUEE_PAUSE + MARQUEE_STEP * steps
+    }
+
+    #[test]
+    fn marquee_offset_rests_then_advances_and_wraps() {
+        assert_eq!(marquee_offset(10, Duration::ZERO), 0);
+        assert_eq!(
+            marquee_offset(10, MARQUEE_PAUSE.saturating_sub(Duration::from_millis(1))),
+            0
+        );
+        assert_eq!(marquee_offset(10, after_steps(3)), 3);
+        assert_eq!(marquee_offset(10, after_steps(9)), 9);
+        assert_eq!(marquee_offset(10, after_steps(10)), 0, "wraps and rests");
+        assert_eq!(marquee_offset(10, after_steps(10) + after_steps(2)), 2);
+        assert_eq!(marquee_offset(0, after_steps(5)), 0);
+    }
+
+    #[test]
+    fn only_the_selected_row_scrolls_its_clipped_cells() {
+        let state = long_name_state();
+        let styles = styles();
+        let width = MAX_FIT_COLUMN_WIDTH;
+
+        let resting = state.render_lines(&styles, 80, 4, "empty", Some(Duration::ZERO));
+        let selected = crate::layout::line_plain(&resting[1]);
+        assert!(selected.starts_with("ether1 - WAN"), "{selected}");
+        assert!(selected.contains('…'), "resting frame keeps the ellipsis");
+
+        let moved = state.render_lines(&styles, 80, 4, "empty", Some(after_steps(7)));
+        let header = crate::layout::line_plain(&moved[0]);
+        let selected = crate::layout::line_plain(&moved[1]);
+        let other = crate::layout::line_plain(&moved[2]);
+        assert!(header.starts_with("Name"), "header must not move: {header}");
+        assert!(
+            selected.starts_with(&LONG_NAME[7..7 + width]),
+            "selected name should start 7 columns in: {selected}"
+        );
+        assert!(!selected.contains('…'), "{selected}");
+        assert!(
+            selected.contains("ether  "),
+            "short cells stay put: {selected}"
+        );
+        assert_eq!(crate::layout::line_width(&moved[1]), 80);
+        assert!(
+            other.starts_with("ether1 - WAN") && other.contains('…'),
+            "unselected rows keep the ellipsis: {other}"
+        );
+        assert_eq!(
+            lines_plain(&state.lines(&styles, 80, 4, "empty")),
+            lines_plain(&resting),
+            "static lines() matches the resting frame"
+        );
+    }
+
+    #[test]
+    fn marquee_loops_through_the_gap_back_to_the_start() {
+        let width = 20;
+        let tail = 5;
+        let steps = u32::try_from(LONG_NAME.len() - tail).expect("short name");
+        let window = marquee_window(LONG_NAME, width, after_steps(steps));
+        let start = width - tail - MARQUEE_GAP.len();
+        let expected = format!(
+            "{}{MARQUEE_GAP}{}",
+            &LONG_NAME[LONG_NAME.len() - tail..],
+            &LONG_NAME[..start]
+        );
+        assert_eq!(window, expected);
+    }
+
+    #[test]
+    fn marquee_skips_cells_that_fit_or_are_too_narrow() {
+        let later = after_steps(4);
+        assert_eq!(marquee_window("ether1", 10, later), "ether1");
+        assert_eq!(
+            marquee_window(LONG_NAME, MARQUEE_MIN_WIDTH - 1, later),
+            clip_line(LONG_NAME, MARQUEE_MIN_WIDTH - 1)
+        );
+    }
+
+    #[test]
+    fn marquee_window_keeps_its_width_across_wide_glyphs() {
+        let text = "名前がとても長いインターフェース";
+        for steps in 0..40 {
+            let window = marquee_window(text, 9, after_steps(steps));
+            assert_eq!(window.width(), 9, "step {steps}: {window:?}");
+        }
+    }
+
+    #[test]
+    fn marquee_restarts_on_another_row_but_survives_a_poll() {
+        let mut state = long_name_state();
+        assert_eq!(state.marquee_key.as_deref(), Some("*1"));
+        let since = state.marquee_since;
+
+        state.set_rows(state.rows.clone());
+        state.sync_marquee();
+        assert_eq!(state.marquee_since, since, "same rows keep the phase");
+
+        // Logs: new rows shift the cursor onto another row until `select_id`
+        // puts it back within the same event.
+        let mut rows = state.rows.clone();
+        rows.reverse();
+        state.set_rows(rows);
+        assert!(state.select_id("*1"));
+        state.sync_marquee();
+        assert_eq!(state.marquee_since, since, "transient rows are ignored");
+
+        state.move_selection(-1);
+        state.sync_marquee();
+        assert_eq!(state.marquee_key.as_deref(), Some("*2"));
+        assert!(state.marquee_since >= since);
     }
 }
