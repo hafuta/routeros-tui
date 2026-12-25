@@ -1274,6 +1274,9 @@ impl App {
             }
         };
         self.sync_activity();
+        for session in &mut self.sessions {
+            session.table.sync_marquee();
+        }
         cmds
     }
 
